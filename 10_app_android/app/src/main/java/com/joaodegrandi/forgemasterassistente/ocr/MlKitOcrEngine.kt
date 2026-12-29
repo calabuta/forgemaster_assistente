@@ -19,7 +19,6 @@ import com.joaodegrandi.forgemasterassistente.model.SourceId
 import com.joaodegrandi.forgemasterassistente.parser.EquipmentSlotDetector
 import com.joaodegrandi.forgemasterassistente.parser.StatParser
 import kotlinx.coroutines.suspendCancellableCoroutine
-import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
@@ -79,13 +78,19 @@ class MlKitOcrEngine : AutoCloseable {
         } else {
             parseSources(detailLines)
         }
-        val focusedNames = readFocusedNames(bitmap, panelType)
+        val focusedNames = readFocusedNames(bitmap, panelType, learnedEquipmentNames)
+        val focusedLevels = readFocusedLevels(bitmap, panelType)
         val safeFocusedNames = validateFocusedEquipmentNames(
             panelType,
             focusedNames,
             learnedEquipmentNames,
         )
-        val drafts = mergeFocusedNames(broadDrafts, safeFocusedNames)
+        val drafts = mergeFocusedLevels(
+            mergeFocusedNames(broadDrafts, safeFocusedNames),
+            focusedLevels,
+            panelType,
+            detailLines,
+        )
         val expectedCount = if (panelType == PanelType.FORGE_COMPARISON) 2 else 1
         val confidence = drafts.minOfOrNull { it.confidence } ?: 0f
         val expectedRecordIsComplete = expectedSourceId?.let { id ->
@@ -133,7 +138,8 @@ class MlKitOcrEngine : AutoCloseable {
     private suspend fun readFocusedNames(
         bitmap: Bitmap,
         panelType: PanelType,
-    ): List<FocusedNameRead?> = focusedNameRects[panelType].orEmpty().map { rect ->
+        learnedEquipmentNames: Map<String, SourceId>,
+    ): List<FocusedNameSelection?> = focusedNameRects[panelType].orEmpty().map { rect ->
         val cropped = bitmap.crop(rect)
         try {
             val variants = listOf(
@@ -149,34 +155,46 @@ class MlKitOcrEngine : AutoCloseable {
                     raw.takeIf { it.any(Char::isLetter) }?.let {
                         FocusedNameCandidate(
                             raw = raw,
-                            normalized = raw.normalizedForAgreement(),
                             confidence = lines.minimumConfidence(),
                         )
                     }
-                }.filter { it.normalized.isNotBlank() }
-                val agreeing = candidates.groupBy(FocusedNameCandidate::normalized)
-                    .values
-                    .filter { it.size >= 2 }
-                    .maxWithOrNull(
-                        compareBy<List<FocusedNameCandidate>>(
-                            { it.size },
-                            { group -> group.maxOf(FocusedNameCandidate::confidence) },
-                        ),
-                    )
-                    ?: return@map null
-                val preferred = agreeing.maxWithOrNull(
-                    compareBy<FocusedNameCandidate>(
-                        { it.hasCompleteRarityBrackets() },
-                        { it.confidence },
-                    ),
-                ) ?: return@map null
-                FocusedNameRead(
-                    raw = preferred.raw,
-                    confidence = agreeing.map { it.confidence }
-                        .filter { it > 0f }
-                        .minOrNull()
-                        ?: 0f,
-                )
+                }
+                FocusedOcrConsensus.selectName(candidates, learnedEquipmentNames)
+            } finally {
+                variants.forEach(Bitmap::recycle)
+            }
+        } finally {
+            cropped.recycle()
+        }
+    }
+
+    private suspend fun readFocusedLevels(
+        bitmap: Bitmap,
+        panelType: PanelType,
+    ): List<Int?> = focusedLevelRects[panelType].orEmpty().map { rect ->
+        val recognizedVariants = readLevelRectVariants(bitmap, rect)
+        FocusedOcrConsensus.selectLevel(recognizedVariants)
+    }
+
+    private suspend fun readLevelRectVariants(
+        bitmap: Bitmap,
+        rect: NormalizedRect,
+    ): List<String> {
+        val cropped = bitmap.crop(rect)
+        try {
+            val variants = listOf(
+                cropped.upscaled(2),
+                cropped.upscaled(3),
+                cropped.upscaled(4),
+                cropped.upscaled(5),
+                cropped.brightTextMaskAndUpscale(3, 105),
+                cropped.outlinedTextOnGrayAndUpscale(3, 190),
+                cropped.outlinedTextOnGrayAndUpscale(3, 220),
+            )
+            return try {
+                variants.map { variant ->
+                    recognize(variant).joinToString(" ") { it.text }
+                }
             } finally {
                 variants.forEach(Bitmap::recycle)
             }
@@ -187,19 +205,21 @@ class MlKitOcrEngine : AutoCloseable {
 
     private fun validateFocusedEquipmentNames(
         panelType: PanelType,
-        reads: List<FocusedNameRead?>,
+        reads: List<FocusedNameSelection?>,
         learnedEquipmentNames: Map<String, SourceId>,
-    ): List<FocusedNameRead?> = when (panelType) {
+    ): List<FocusedNameSelection?> = when (panelType) {
         PanelType.EQUIPMENT_DETAIL -> reads.map { read ->
             read?.takeIf {
                 EquipmentSlotDetector.detect(
-                    parseSourceName(it.raw).second,
+                    FocusedOcrConsensus.parseSourceName(it.raw).second,
                     learnedEquipmentNames,
                 ) != null
             }
         }
         PanelType.FORGE_COMPARISON -> {
-            val names = reads.mapNotNull { it?.let { read -> parseSourceName(read.raw).second } }
+            val names = reads.mapNotNull {
+                it?.let { read -> FocusedOcrConsensus.parseSourceName(read.raw).second }
+            }
             if (
                 names.size == reads.size &&
                 EquipmentSlotDetector.detectCompatible(names, learnedEquipmentNames) != null
@@ -214,13 +234,13 @@ class MlKitOcrEngine : AutoCloseable {
 
     private fun mergeFocusedNames(
         drafts: List<OcrSourceDraft>,
-        focusedNames: List<FocusedNameRead?>,
+        focusedNames: List<FocusedNameSelection?>,
     ): List<OcrSourceDraft> = drafts.mapIndexed { index, draft ->
         val focused = focusedNames.getOrNull(index)
         if (focused == null) {
             draft.copy(rarity = "", name = "", confidence = 0f)
         } else {
-            val (rarity, name) = parseSourceName(focused.raw)
+            val (rarity, name) = FocusedOcrConsensus.parseSourceName(focused.raw)
             draft.copy(
                 rarity = rarity,
                 name = name,
@@ -228,6 +248,22 @@ class MlKitOcrEngine : AutoCloseable {
                 rawLines = listOf(focused.raw) + draft.rawLines,
             )
         }
+    }
+
+    private fun mergeFocusedLevels(
+        drafts: List<OcrSourceDraft>,
+        focusedLevels: List<Int?>,
+        panelType: PanelType,
+        detailLines: List<OcrTextLine>,
+    ): List<OcrSourceDraft> = drafts.mapIndexed { index, draft ->
+        draft.copy(
+            level = focusedLevels.getOrNull(index)
+                ?: draft.level
+                ?: FocusedOcrConsensus.contextualLevelOne(
+                    panelType,
+                    detailLines.map(OcrTextLine::text),
+                ),
+        )
     }
 
     private fun parseSkills(lines: List<OcrTextLine>, minConfidence: Float): OcrReadResult {
@@ -283,7 +319,9 @@ class MlKitOcrEngine : AutoCloseable {
             .maxByOrNull(OcrTextLine::centerY)
             ?: group.filter(::isSourceNameCandidate)
                 .minByOrNull { abs(it.centerY - firstMainStatLine.centerY) }
-        val (rarity, name) = nameLine?.let { parseSourceName(it.text) } ?: ("" to "")
+        val (rarity, name) = nameLine?.let {
+            FocusedOcrConsensus.parseSourceName(it.text)
+        } ?: ("" to "")
         val mainStats = mainStatLines.mapNotNull(::parseMainStat)
         val subStats = group.mapNotNull { line ->
             StatParser.parseSubStat(line.text, line.confidence)
@@ -351,17 +389,6 @@ class MlKitOcrEngine : AutoCloseable {
         )
     }
 
-    private fun parseSourceName(raw: String): Pair<String, String> {
-        val cleaned = raw.trim().trimStart('(', '[', '{')
-        val separatorIndex = cleaned.indexOfFirst { it == ']' || it == ')' || it == '}' }
-        return if (separatorIndex in 1 until cleaned.lastIndex) {
-            cleaned.substring(0, separatorIndex).trim() to
-                cleaned.substring(separatorIndex + 1).trim()
-        } else {
-            "" to cleaned
-        }
-    }
-
     private fun looksLikePercentStat(raw: String): Boolean = Regex(
         pattern = """^[+]?\s*[0-9]+(?:[.,][0-9]+)?\s*%\s*\p{L}+.*$""",
         option = RegexOption.IGNORE_CASE,
@@ -413,6 +440,93 @@ class MlKitOcrEngine : AutoCloseable {
         }
     }
 
+    private fun Bitmap.brightTextMaskAndUpscale(
+        scaleFactor: Int,
+        threshold: Int,
+    ): Bitmap {
+        val masked = toBrightTextMask(threshold)
+        return try {
+            masked.upscaled(scaleFactor)
+        } finally {
+            masked.recycle()
+        }
+    }
+
+    private fun Bitmap.toBrightTextMask(threshold: Int): Bitmap {
+        val pixels = IntArray(width * height)
+        getPixels(pixels, 0, width, 0, 0, width, height)
+        pixels.indices.forEach { index ->
+            val pixel = pixels[index]
+            val luminance = (
+                Color.red(pixel) * 299 +
+                    Color.green(pixel) * 587 +
+                    Color.blue(pixel) * 114
+                ) / 1000
+            pixels[index] = if (luminance >= threshold) Color.BLACK else Color.WHITE
+        }
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun Bitmap.outlinedTextOnGrayAndUpscale(
+        scaleFactor: Int,
+        whiteThreshold: Int,
+    ): Bitmap {
+        val separated = separateConnectedWhiteBackground(whiteThreshold)
+        return try {
+            separated.upscaled(scaleFactor)
+        } finally {
+            separated.recycle()
+        }
+    }
+
+    private fun Bitmap.separateConnectedWhiteBackground(whiteThreshold: Int): Bitmap {
+        val pixels = IntArray(width * height)
+        getPixels(pixels, 0, width, 0, 0, width, height)
+        val isWhite = BooleanArray(pixels.size) { index ->
+            val pixel = pixels[index]
+            val red = Color.red(pixel)
+            val green = Color.green(pixel)
+            val blue = Color.blue(pixel)
+            val luminance = (red * 299 + green * 587 + blue * 114) / 1000
+            luminance >= whiteThreshold && maxOf(red, green, blue) - minOf(red, green, blue) <= 24
+        }
+        val connected = BooleanArray(pixels.size)
+        val queue = IntArray(pixels.size)
+        var readIndex = 0
+        var writeIndex = 0
+
+        fun enqueue(index: Int) {
+            if (isWhite[index] && !connected[index]) {
+                connected[index] = true
+                queue[writeIndex++] = index
+            }
+        }
+
+        for (x in 0 until width) {
+            enqueue(x)
+            enqueue((height - 1) * width + x)
+        }
+        for (y in 0 until height) {
+            enqueue(y * width)
+            enqueue(y * width + width - 1)
+        }
+        while (readIndex < writeIndex) {
+            val index = queue[readIndex++]
+            val x = index % width
+            val y = index / width
+            if (x > 0) enqueue(index - 1)
+            if (x + 1 < width) enqueue(index + 1)
+            if (y > 0) enqueue(index - width)
+            if (y + 1 < height) enqueue(index + width)
+        }
+
+        val gray = Color.rgb(96, 96, 96)
+        connected.indices.forEach { index ->
+            if (connected[index]) pixels[index] = gray
+        }
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
     private fun Bitmap.toColorFillMask(): Bitmap {
         val pixels = IntArray(width * height)
         getPixels(pixels, 0, width, 0, 0, width, height)
@@ -429,14 +543,6 @@ class MlKitOcrEngine : AutoCloseable {
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
-    private fun String.normalizedForAgreement(): String = lowercase(Locale.ROOT)
-        .replace(Regex("[^a-z0-9]+"), " ")
-        .trim()
-
-    private fun FocusedNameCandidate.hasCompleteRarityBrackets(): Boolean =
-        raw.indexOfFirst { it == '[' || it == '(' || it == '{' } >= 0 &&
-            raw.indexOfFirst { it == ']' || it == ')' || it == '}' } > 0
-
     private fun List<OcrTextLine>.minimumConfidence(): Float =
         map { it.confidence }.filter { it > 0f }.minOrNull() ?: 0f
 
@@ -445,17 +551,6 @@ class MlKitOcrEngine : AutoCloseable {
         addOnFailureListener { continuation.resumeWithException(it) }
         addOnCanceledListener { continuation.cancel() }
     }
-
-    private data class FocusedNameCandidate(
-        val raw: String,
-        val normalized: String,
-        val confidence: Float,
-    )
-
-    private data class FocusedNameRead(
-        val raw: String,
-        val confidence: Float,
-    )
 
     private companion object {
         const val FORGE_GROUP_SPLIT_Y = 0.55f
@@ -475,5 +570,15 @@ class MlKitOcrEngine : AutoCloseable {
                 NormalizedRect(0.259f, 0.419f, 0.889f, 0.462f),
             ),
         )
+
+        val focusedLevelRects = mapOf(
+            PanelType.MOUNT_DETAIL to listOf(
+                NormalizedRect(0.075f, 0.480f, 0.280f, 0.535f),
+            ),
+            PanelType.PET_DETAIL to listOf(
+                NormalizedRect(0.075f, 0.480f, 0.280f, 0.535f),
+            ),
+        )
+
     }
 }

@@ -31,17 +31,58 @@ ANDROID_SDK_ROOT="$HOME/Library/Android/sdk" \
 ./gradlew assembleDebug
 ```
 
-O APK gerado fica em `app/build/outputs/apk/debug/app-debug.apk`.
+O Gradle separa os arquivos de compilação e o cache do Kotlin por cópia do
+projeto. O diretório local inclui um identificador calculado a partir do
+caminho desta cópia. Consulte o destino dos APKs com `./gradlew -q printApkDir`
+no macOS ou Linux e com `.\gradlew.bat -q printApkDir` no Windows. Abra
+`debug/app-debug.apk` nesse diretório.
 
-## Testar
+| Sistema | Raiz do cache local |
+|---|---|
+| macOS | `$HOME/Library/Caches/ForgeMasterAssistente/` |
+| Windows | `%LOCALAPPDATA%\ForgeMasterAssistente\` ou `%USERPROFILE%\AppData\Local\ForgeMasterAssistente\` |
+| Linux | `$XDG_CACHE_HOME/ForgeMasterAssistente/` ou `$HOME/.cache/ForgeMasterAssistente/` |
 
-Com o AVD ou aparelho Android 16 conectado:
+O Gradle inicializa o cache de projeto `.gradle` antes de ler o script de
+compilação. Para mantê-lo também fora do OneDrive, passe
+`--project-cache-dir` em cada chamada com uma pasta local exclusiva dessa
+cópia. No macOS, por exemplo, use
+`./gradlew --project-cache-dir "$HOME/Library/Caches/ForgeMasterAssistente/gradle-principal" assembleDebug`.
+O Android Studio pode continuar criando `.gradle` na pasta do projeto.
+
+## Testar localmente
+
+Sem aparelho:
 
 ```bash
 JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
 ANDROID_SDK_ROOT="$HOME/Library/Android/sdk" \
-./gradlew testDebugUnitTest connectedDebugAndroidTest lintDebug
+./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
+
+Use `./gradlew connectedDebugAndroidTest` somente em um AVD descartável.
+O ciclo de instalação do Gradle pode apagar os dados locais do aplicativo.
+
+### Teste em aparelho físico
+
+Monte os dois APKs e instale ambos como atualização, sem desinstalar o app:
+
+```bash
+./gradlew assembleDebug assembleDebugAndroidTest
+APK_DIR="$(./gradlew -q printApkDir)" || exit 1
+
+"$ANDROID_SDK_ROOT/platform-tools/adb" install -r \
+  "$APK_DIR/debug/app-debug.apk"
+"$ANDROID_SDK_ROOT/platform-tools/adb" install -r -t \
+  "$APK_DIR/androidTest/debug/app-debug-androidTest.apk"
+"$ANDROID_SDK_ROOT/platform-tools/adb" shell am instrument -w \
+  com.joaodegrandi.forgemasterassistente.test/androidx.test.runner.AndroidJUnitRunner
+"$ANDROID_SDK_ROOT/platform-tools/adb" uninstall \
+  com.joaodegrandi.forgemasterassistente.test
+```
+
+O teste de persistência usa um DataStore temporário com nome aleatório no
+cache. Ele não abre `forgemaster_state.preferences_pb`.
 
 As capturas em `../20_referencias/telas/` são empacotadas somente no APK de
 teste instrumentado. O APK do aplicativo foi verificado sem essas imagens.
@@ -65,11 +106,11 @@ teste instrumentado. O APK do aplicativo foi verificado sem essas imagens.
 
 O APK não solicita internet, estado de rede ou armazenamento.
 
-## Resultado da validação local
+## Resultado da validação
 
-- 9 testes unitários aprovados.
-- 3 testes instrumentados aprovados no AVD Android 16/API 36.
-- OCR dos valores das 15 capturas aprovado.
+- 65 testes unitários aprovados.
+- 13 testes instrumentados aprovados no Galaxy S24 Ultra Android 16/API 36.
+- OCR exato das 15 capturas e repetição da leitura do nível de pet aprovados.
 - Android Lint: 0 erros; permanecem apenas avisos compatíveis com as versões
   fixadas no plano e com o alvo exclusivo Android 16.
 

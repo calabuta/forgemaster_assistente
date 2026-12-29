@@ -10,7 +10,7 @@ object StatParser {
         pattern = """^[+]?([0-9]+(?:[.,][0-9]+)?)([kKmMbB]?)$""",
     )
     private val statLine = Regex(
-        pattern = """^[+]?([0-9]+(?:[.,][0-9]+)?)\s*%\s+(.+?)\s*$""",
+        pattern = """^\+\s*([0-9]+(?:[.,][0-9]+)?)\s*%\s+(.+?)\s*$""",
         option = RegexOption.IGNORE_CASE,
     )
     private val levelPattern = Regex(

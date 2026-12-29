@@ -14,6 +14,7 @@ object EquipmentSlotDetector {
         "necklace" to SourceId.NECKLACE,
         "ring" to SourceId.RING,
         "sword" to SourceId.WEAPON,
+        "hammer" to SourceId.WEAPON,
         "greaves" to SourceId.BOOT,
         "feet" to SourceId.BOOT,
         "belt" to SourceId.BELT,

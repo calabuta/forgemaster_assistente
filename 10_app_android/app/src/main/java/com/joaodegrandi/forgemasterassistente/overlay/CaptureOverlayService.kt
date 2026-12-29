@@ -42,20 +42,18 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.joaodegrandi.forgemasterassistente.R
 import com.joaodegrandi.forgemasterassistente.model.CalibrationDraft
-import com.joaodegrandi.forgemasterassistente.model.ComparisonResult
 import com.joaodegrandi.forgemasterassistente.model.FieldExpectation
 import com.joaodegrandi.forgemasterassistente.model.NumericField
 import com.joaodegrandi.forgemasterassistente.model.OcrReadResult
 import com.joaodegrandi.forgemasterassistente.model.OcrSourceDraft
 import com.joaodegrandi.forgemasterassistente.model.PanelType
-import com.joaodegrandi.forgemasterassistente.model.PetComparison
-import com.joaodegrandi.forgemasterassistente.model.Recommendation
 import com.joaodegrandi.forgemasterassistente.model.SourceId
 import com.joaodegrandi.forgemasterassistente.model.SourceRecord
 import com.joaodegrandi.forgemasterassistente.model.WeaponMode
 import com.joaodegrandi.forgemasterassistente.model.mainStatExpectation
 import com.joaodegrandi.forgemasterassistente.ocr.MlKitOcrEngine
 import com.joaodegrandi.forgemasterassistente.parser.EquipmentSlotDetector
+import com.joaodegrandi.forgemasterassistente.parser.ForgeComparisonResolver
 import com.joaodegrandi.forgemasterassistente.parser.StatParser
 import com.joaodegrandi.forgemasterassistente.scoring.ReplacementEvaluator
 import com.joaodegrandi.forgemasterassistente.storage.AppStorage
@@ -68,9 +66,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.math.BigDecimal
-import java.math.RoundingMode
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -88,7 +83,7 @@ class CaptureOverlayService : Service() {
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var cardView: View? = null
     private var calibrationTarget: SourceId? = null
-    private val pendingCapture = AtomicBoolean(false)
+    private val captureGate = SingleCaptureGate()
     private val pendingCropPreview = AtomicBoolean(false)
     private var stopping = false
 
@@ -150,16 +145,20 @@ class CaptureOverlayService : Service() {
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).also { reader ->
             reader.setOnImageAvailableListener({ available ->
                 val image = available.acquireLatestImage() ?: return@setOnImageAvailableListener
-                if (!pendingCapture.compareAndSet(true, false)) {
+                if (!captureGate.consumeFrame()) {
                     image.close()
                     return@setOnImageAvailableListener
                 }
                 val bitmap = try {
                     image.toBitmap(width, height)
+                } catch (_: Throwable) {
+                    captureGate.complete()
+                    return@setOnImageAvailableListener
                 } finally {
                     image.close()
                 }
                 if (pendingCropPreview.compareAndSet(true, false)) {
+                    captureGate.complete()
                     mainHandler.post {
                         bubbleView?.visibility = View.VISIBLE
                         CropPreviewStore.replace(bitmap)
@@ -185,19 +184,19 @@ class CaptureOverlayService : Service() {
     }
 
     private fun requestSingleCapture() {
-        if (pendingCapture.get()) return
+        if (!captureGate.reserve()) return
         hideCard()
         bubbleView?.visibility = View.INVISIBLE
         mainHandler.postDelayed({
-            pendingCapture.set(true)
+            captureGate.markReady()
         }, 140L)
     }
 
     private fun processCapturedBitmap(bitmap: Bitmap) {
         serviceScope.launch {
-            val crops = storage.currentCropProfiles()
-            val learnedEquipmentNames = storage.currentLearnedEquipmentNames()
             val result = try {
+                val crops = storage.currentCropProfiles()
+                val learnedEquipmentNames = storage.currentLearnedEquipmentNames()
                 ocrEngine.read(
                     bitmap,
                     cropProfiles = crops,
@@ -207,6 +206,7 @@ class CaptureOverlayService : Service() {
                 null
             } finally {
                 bitmap.recycle()
+                captureGate.complete()
             }
             withContext(Dispatchers.Main) {
                 if (result == null) {
@@ -237,32 +237,22 @@ class CaptureOverlayService : Service() {
                 serviceScope.launch {
                     val build = storage.currentBuild()
                     val learnedEquipmentNames = storage.currentLearnedEquipmentNames()
-                    val savedMatch = build.sources.filter { source ->
-                        source.id in EQUIPMENT_IDS &&
-                            source.name.normalized() == equipped.name.normalized()
-                    }.singleOrNull()?.id
-                    val comparedNames = listOf(equipped.name, candidate.name)
-                    val detected = EquipmentSlotDetector.detectCompatible(
-                        comparedNames,
-                        learnedEquipmentNames,
+                    val resolution = ForgeComparisonResolver.resolve(
+                        equippedName = equipped.name,
+                        candidateName = candidate.name,
+                        build = build,
+                        learnedNames = learnedEquipmentNames,
                     )
-                    val sourceId = detected ?: savedMatch
-                    if (
-                        sourceId != null &&
-                        comparedNames.none { name ->
-                            EquipmentSlotDetector.conflictsWith(
-                                sourceId,
-                                name,
-                                learnedEquipmentNames,
-                            )
-                        }
-                    ) {
-                        storage.learnEquipmentNames(comparedNames, sourceId)
+                    if (resolution.sourceId != null && resolution.namesToLearn.isNotEmpty()) {
+                        storage.learnEquipmentNames(
+                            resolution.namesToLearn,
+                            resolution.sourceId,
+                        )
                     }
                     withContext(Dispatchers.Main) {
                         showSourceEditor(
                             candidate,
-                            sourceId,
+                            resolution.sourceId,
                             EditorPurpose.COMPARISON,
                             result,
                             selectableIds = EQUIPMENT_IDS,
@@ -291,6 +281,20 @@ class CaptureOverlayService : Service() {
                                 }
                     }
                 }
+                val initialPetSlot = if (
+                    calibrationId == null && result.panelType == PanelType.PET_DETAIL
+                ) {
+                    val candidate = result.sources.first().toSourceRecord(SourceId.PET_1)
+                    OverlayPresentation.initialPetSlot(
+                        ReplacementEvaluator.comparePet(
+                            storage.currentBuild(),
+                            candidate,
+                            storage.currentMode(),
+                        ),
+                    )
+                } else {
+                    SourceId.PET_1
+                }
                 withContext(Dispatchers.Main) {
                     when {
                         calibrationId != null -> showSourceEditor(
@@ -307,7 +311,7 @@ class CaptureOverlayService : Service() {
                         )
                         else -> showSourceEditor(
                             result.sources.first(),
-                            SourceId.PET_1,
+                            initialPetSlot,
                             EditorPurpose.PET_COMPARISON,
                             result,
                             selectableIds = PET_IDS,
@@ -474,9 +478,9 @@ class CaptureOverlayService : Service() {
                             record,
                             activeMode,
                         )
-                        formatPetComparison(petComparison)
+                        OverlayPresentation.formatPetComparison(petComparison)
                     }
-                    else -> formatComparison(
+                    else -> OverlayPresentation.formatComparison(
                         ReplacementEvaluator.compare(
                             storage.currentBuild(),
                             sourceId,
@@ -503,14 +507,14 @@ class CaptureOverlayService : Service() {
         sourceSpinner?.setOnItemSelectedListener(SimpleItemSelectedListener { recompute() })
 
         if (purpose != EditorPurpose.CALIBRATION) {
-            content.actionButton("Descartar leitura") { hideCard() }
+            content.actionButton(ComparisonAction.DISCARD.label) { hideCard() }
         }
         content.actionButton(
             when {
                 purpose == EditorPurpose.CALIBRATION && !valuesConfirmed ->
                     "Confirmar e salvar no rascunho"
                 purpose == EditorPurpose.CALIBRATION -> "Salvar no rascunho"
-                else -> "Equipei no jogo"
+                else -> ComparisonAction.EQUIPPED.label
             },
         ) {
             val record = latestRecord
@@ -564,7 +568,7 @@ class CaptureOverlayService : Service() {
             }
         }
         if (purpose != EditorPurpose.CALIBRATION) {
-            content.actionButton("Reler tela") { requestSingleCapture() }
+            content.actionButton(ComparisonAction.REREAD.label) { requestSingleCapture() }
         }
         content.actionButton("Alternar modo Melee/Ranged") {
             serviceScope.launch {
@@ -718,7 +722,7 @@ class CaptureOverlayService : Service() {
             hideCard()
         }
         content.actionButton("Ajustar recortes sobre prévia") {
-            if (!pendingCapture.get()) {
+            if (!captureGate.isBusy()) {
                 pendingCropPreview.set(true)
                 requestSingleCapture()
             }
@@ -826,36 +830,6 @@ class CaptureOverlayService : Service() {
         }.getOrNull()
     }
 
-    private fun formatComparison(result: ComparisonResult): String {
-        val delta = result.delta?.multiply(BigDecimal("100"))
-            ?.setScale(2, RoundingMode.HALF_UP)
-            ?.toPlainString()
-        val normalizedLevel = result.normalizedLevel?.let { " · NORMALIZADO LV. $it" }.orEmpty()
-        val header = when (result.recommendation) {
-            Recommendation.EQUIPAR -> "MANTER  +${delta}%$normalizedLevel"
-            Recommendation.VENDER -> "VENDER  ${delta}%$normalizedLevel"
-            Recommendation.INCONCLUSIVO -> "INCONCLUSIVO$normalizedLevel"
-        }
-        val changes = result.changes.joinToString("\n") { change ->
-            val ignored = if (change.affectsDecision) "" else " (ignorado na decisão)"
-            "${change.label}: ${change.before.strip()} → ${change.after.strip()}$ignored"
-        }
-        return buildString {
-            appendLine(header)
-            appendLine(result.reason)
-            appendLine("Dano: ${result.damageBefore.short()} → ${result.damageAfter.short()}")
-            if (changes.isNotBlank()) append(changes)
-        }.trim()
-    }
-
-    private fun formatPetComparison(result: PetComparison): String = buildString {
-        appendLine("Cenários do pet candidato")
-        result.scenarios.forEach { scenario ->
-            appendLine("${scenario.sourceId?.displayName()}: ${formatComparison(scenario).lineSequence().first()}")
-        }
-        append("Melhor substituição: ${result.best?.sourceId?.displayName() ?: "inconclusiva"}")
-    }
-
     private fun createNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
@@ -904,6 +878,7 @@ class CaptureOverlayService : Service() {
         imageThread?.quitSafely()
         imageThread = null
         pendingCropPreview.set(false)
+        captureGate.reset()
         projection?.stop()
         projection = null
         ocrEngine.close()
@@ -966,16 +941,16 @@ class CaptureOverlayService : Service() {
         val prefix = "Modo ativo: ${mode.name}\n"
         val fullText = prefix + message
         text = SpannableString(fullText).apply {
-            Regex("(?:MANTER|VENDER)[^\\n]*").findAll(message).forEach { match ->
-                val color = if (match.value.startsWith("MANTER")) {
-                    Color.rgb(0, 132, 67)
-                } else {
-                    Color.rgb(198, 40, 40)
+            OverlayPresentation.recommendationHighlights(message).forEach { highlight ->
+                val color = when (highlight.tone) {
+                    RecommendationTone.POSITIVE -> OverlayPresentation.POSITIVE_COLOR_ARGB
+                    RecommendationTone.NEGATIVE -> OverlayPresentation.NEGATIVE_COLOR_ARGB
+                    RecommendationTone.NEUTRAL -> Color.rgb(25, 28, 34)
                 }
                 setSpan(
                     ForegroundColorSpan(color),
-                    prefix.length + match.range.first,
-                    prefix.length + match.range.last + 1,
+                    prefix.length + highlight.range.first,
+                    prefix.length + highlight.range.last + 1,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
                 )
             }
@@ -983,23 +958,6 @@ class CaptureOverlayService : Service() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun String.normalized(): String = lowercase(Locale.ROOT)
-        .replace(Regex("[^a-z0-9]+"), " ")
-        .trim()
-
-    private fun BigDecimal.strip(): String = stripTrailingZeros().toPlainString()
-
-    private fun BigDecimal.short(): String {
-        val absolute = abs(toDouble())
-        val (divisor, suffix) = when {
-            absolute >= 1_000_000_000 -> BigDecimal("1000000000") to "b"
-            absolute >= 1_000_000 -> BigDecimal("1000000") to "m"
-            absolute >= 1_000 -> BigDecimal("1000") to "k"
-            else -> BigDecimal.ONE to ""
-        }
-        return divide(divisor, 2, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString() + suffix
-    }
 
     private fun SourceId.displayName(): String = when (this) {
         SourceId.HEAD -> "Cabeça"

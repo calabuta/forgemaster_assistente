@@ -9,6 +9,10 @@ sem executar ações no jogo.
 > Projeto pessoal, independente e não oficial. Não possui vínculo, aprovação
 > ou afiliação com os desenvolvedores ou detentores da marca Forge Master.
 
+## Repositório
+
+Repositório canônico: `https://github.com/calabuta/forgemaster_assistente`.
+
 ## Objetivo e estado atual
 
 O MVP foi desenvolvido para um Galaxy S24 Ultra com Android 16/API 36. Ele já
@@ -270,11 +274,11 @@ No diretório `10_app_android/`:
 ./gradlew assembleDebug
 ```
 
-O APK será criado em:
-
-```text
-10_app_android/app/build/outputs/apk/debug/app-debug.apk
-```
+O Gradle grava os arquivos de compilação no cache local de cada máquina, fora
+do OneDrive. Execute `./gradlew -q printApkDir` no macOS ou
+`.\gradlew.bat -q printApkDir` no Windows e abra `debug/app-debug.apk` na
+pasta indicada. O [guia do projeto Android](10_app_android/README.md#compilar)
+detalha os caminhos e o cache do Gradle.
 
 O repositório não versiona APKs, chaves de assinatura, `local.properties`,
 caches ou builds locais.
@@ -287,16 +291,24 @@ Validação principal:
 ./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
 
-Com um emulador ou aparelho Android 16 conectado:
+Em um AVD Android 16 limpo:
 
 ```bash
 ./gradlew connectedDebugAndroidTest
 ```
 
-O estado atual possui 17 testes unitários para parser, fórmula, tetos,
-Melee/Ranged, substituições, pets, normalização e casos inconclusivos. Há três
-testes instrumentados para OCR das 15 capturas de referência, persistência,
-desfazer e controles essenciais da interface. O Android Lint conclui sem erros.
+Evite `connectedDebugAndroidTest` em um aparelho com dados do aplicativo.
+O ciclo de instalação do Gradle pode apagar esses dados. Para testes em
+aparelho físico, consulte `10_app_android/README.md`.
+
+O estado atual possui 65 testes unitários. Eles cobrem parser, mapa dos 13
+slots, confiança mínima, fórmula e tetos, Melee/Ranged, substituições,
+normalização independente dos três pets e da montaria, resolução e aprendizado
+seguro de nomes, regressões Hammer/Sword e Grip/Impulse, uma captura por toque,
+ordem das ações e apresentação verde/vermelha. Há 13 testes instrumentados para
+OCR exato das 15 capturas, repetição do nível branco do pet, detecção automática
+da comparação, DataStore temporário isolado, troca atômica, desfazer, modo e
+controles essenciais da interface. O Android Lint conclui sem erros.
 
 As capturas são adicionadas somente ao source set `androidTest`; não entram no
 APK principal.

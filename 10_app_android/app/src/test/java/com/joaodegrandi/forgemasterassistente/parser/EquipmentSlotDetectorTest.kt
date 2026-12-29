@@ -17,6 +17,7 @@ class EquipmentSlotDetectorTest {
             "Void Necklace" to SourceId.NECKLACE,
             "Solar Ring" to SourceId.RING,
             "Ancient Sword" to SourceId.WEAPON,
+            "Quantum Hammer" to SourceId.WEAPON,
             "Divine Greaves" to SourceId.BOOT,
             "Antimatter Feet" to SourceId.BOOT,
             "Modern Belt" to SourceId.BELT,
@@ -72,5 +73,34 @@ class EquipmentSlotDetectorTest {
         assertEquals(SourceId.GLOVE, EquipmentSlotDetector.detect("Phase Shift", learned))
         assertEquals(SourceId.RING, EquipmentSlotDetector.detect("Probability Ring", learned))
         assertEquals(SourceId.GLOVE, afterConflictingLearning["phase shift"])
+        assertEquals(SourceId.RING, EquipmentSlotDetector.detect("Probability Ring", learned))
+    }
+
+    @Test
+    fun learningNormalizesPunctuationIsIdempotentAndIgnoresBlankNames() {
+        val once = EquipmentSlotDetector.learnNames(
+            emptyMap(),
+            listOf(" [Quantum] Phase-Shift ", "", "   "),
+            SourceId.WEAPON,
+        )
+        val twice = EquipmentSlotDetector.learnNames(
+            once,
+            listOf("[Quantum] Phase Shift"),
+            SourceId.WEAPON,
+        )
+
+        assertEquals(mapOf("quantum phase shift" to SourceId.WEAPON), once)
+        assertEquals(once, twice)
+        assertEquals(
+            SourceId.WEAPON,
+            EquipmentSlotDetector.detect("{Quantum} PHASE SHIFT!", twice),
+        )
+    }
+
+    @Test
+    fun comparisonDoesNotConfuseRingWithWeaponOrUnknownOcrText() {
+        assertEquals(SourceId.RING, EquipmentSlotDetector.detect("[Quantum] Probability Ring"))
+        assertEquals(SourceId.WEAPON, EquipmentSlotDetector.detect("[Quantum] Black Hammer"))
+        assertNull(EquipmentSlotDetector.detect("OYANTUJ PROBABITTY"))
     }
 }

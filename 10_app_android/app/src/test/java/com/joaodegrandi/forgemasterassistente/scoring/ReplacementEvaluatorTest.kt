@@ -11,7 +11,10 @@ import com.joaodegrandi.forgemasterassistente.model.WeaponMode
 import java.math.BigDecimal
 import java.math.MathContext
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReplacementEvaluatorTest {
@@ -241,6 +244,194 @@ class ReplacementEvaluatorTest {
 
         assertEquals(Recommendation.INCONCLUSIVO, result.recommendation)
         assertNull(result.delta)
+    }
+
+    @Test
+    fun rejectsMissingOrIncompleteCurrentSourceAndAcceptsExactConfidenceBoundary() {
+        val missing = ReplacementEvaluator.compare(
+            BuildState(),
+            SourceId.GLOVE,
+            glove("110"),
+            WeaponMode.MELEE,
+        )
+        assertEquals(Recommendation.INCONCLUSIVO, missing.recommendation)
+        assertNull(missing.delta)
+
+        val incompleteCurrent = glove("100").copy(baseDamage = NumericField())
+        assertEquals(
+            Recommendation.INCONCLUSIVO,
+            ReplacementEvaluator.compare(
+                BuildState(listOf(incompleteCurrent)),
+                SourceId.GLOVE,
+                glove("110"),
+                WeaponMode.MELEE,
+            ).recommendation,
+        )
+
+        val atBoundary = glove("110").copy(
+            baseDamage = NumericField.recognized(BigDecimal("110"), confidence = 0.85f),
+            ocrConfidence = 0.85f,
+        )
+        assertEquals(
+            Recommendation.EQUIPAR,
+            ReplacementEvaluator.compare(
+                BuildState(listOf(glove("100"))),
+                SourceId.GLOVE,
+                atBoundary,
+                WeaponMode.MELEE,
+            ).recommendation,
+        )
+    }
+
+    @Test
+    fun completePetComparisonUsesIndependentTargetLevelForEverySlot() {
+        val build = BuildState(
+            listOf(
+                pet(SourceId.PET_1, "29.7", level = 5, name = "Pet A", health = "69.9"),
+                pet(SourceId.PET_2, "76.4", level = 100, name = "Pet B", health = "179.9"),
+                pet(SourceId.PET_3, "28.5", level = 1, name = "Pet C", health = "67.2"),
+            ),
+        )
+        val candidate = pet(
+            SourceId.PET_1,
+            "30",
+            level = 2,
+            name = "Candidate With Own Base",
+            health = "80",
+        )
+
+        val result = ReplacementEvaluator.comparePet(build, candidate, WeaponMode.MELEE)
+
+        assertEquals(listOf(5, 100, 2), result.scenarios.map { it.normalizedLevel })
+        assertTrue(result.scenarios.all { it.delta != null })
+        assertNotNull(result.best)
+    }
+
+    @Test
+    fun oneMissingActivePetLevelDoesNotInvalidateOtherScenarios() {
+        val build = BuildState(
+            listOf(
+                pet(SourceId.PET_1, "100", level = 5),
+                pet(SourceId.PET_2, "200", level = null),
+                pet(SourceId.PET_3, "300", level = 10),
+            ),
+        )
+
+        val result = ReplacementEvaluator.comparePet(
+            build,
+            pet(SourceId.PET_1, "250", level = 3),
+            WeaponMode.MELEE,
+        )
+
+        assertNotNull(result.scenarios[0].delta)
+        assertNull(result.scenarios[1].delta)
+        assertNotNull(result.scenarios[2].delta)
+        assertNotNull(result.best)
+    }
+
+    @Test
+    fun missingCandidateLevelMakesAllPetScenariosInconclusive() {
+        val build = BuildState(
+            listOf(
+                pet(SourceId.PET_1, "100", level = 1),
+                pet(SourceId.PET_2, "200", level = 5),
+                pet(SourceId.PET_3, "300", level = 100),
+            ),
+        )
+
+        val result = ReplacementEvaluator.comparePet(
+            build,
+            pet(SourceId.PET_1, "250", level = null),
+            WeaponMode.MELEE,
+        )
+
+        assertTrue(result.scenarios.all { it.recommendation == Recommendation.INCONCLUSIVO })
+        assertTrue(result.scenarios.all { it.delta == null })
+        assertNull(result.best)
+    }
+
+    @Test
+    fun missingOnePetSlotKeepsExistingPetScenariosComparable() {
+        val build = BuildState(
+            listOf(
+                pet(SourceId.PET_1, "100", level = 1),
+                pet(SourceId.PET_3, "300", level = 1),
+            ),
+        )
+
+        val result = ReplacementEvaluator.comparePet(
+            build,
+            pet(SourceId.PET_1, "250", level = 1),
+            WeaponMode.MELEE,
+        )
+
+        assertNotNull(result.scenarios[0].delta)
+        assertNull(result.scenarios[1].delta)
+        assertNotNull(result.scenarios[2].delta)
+    }
+
+    @Test
+    fun higherLevelMountCandidateIsNeverReduced() {
+        val current = SourceRecord(
+            id = SourceId.MOUNT,
+            name = "Current",
+            level = 1,
+            baseDamage = NumericField.recognized(BigDecimal("220")),
+            baseHealth = NumericField.recognized(BigDecimal("1760")),
+            ocrConfidence = 1f,
+        )
+        val candidate = current.copy(name = "Bag", level = 57, baseDamage = NumericField.recognized(BigDecimal("307")))
+
+        val result = ReplacementEvaluator.compare(
+            BuildState(listOf(current)),
+            SourceId.MOUNT,
+            candidate,
+            WeaponMode.MELEE,
+        )
+
+        assertEquals(57, result.normalizedLevel)
+        assertDecimalEquals(BigDecimal("307"), result.damageAfter)
+        assertTrue(result.damageBefore > BigDecimal("220"))
+    }
+
+    @Test
+    fun normalizationAtEqualLevelPreservesIdentityAndSubstats() {
+        val candidate = pet(
+            SourceId.PET_1,
+            "76.4",
+            level = 100,
+            name = "Kitsune",
+            health = "179.9",
+        ).copy(
+            rarity = "Multiverse",
+            subStats = listOf(SubStat(StatType.MELEE_DAMAGE, "45.2", "+45.2% Melee Damage", 1f)),
+        )
+        val normalized = ReplacementEvaluator.normalizedCandidateForReplacement(
+            BuildState(listOf(pet(SourceId.PET_1, "70", level = 100))),
+            SourceId.PET_1,
+            candidate,
+        )
+
+        assertEquals(candidate, normalized)
+    }
+
+    @Test
+    fun changedStatsAreCompleteOmitUnchangedAndMarkIgnoredValues() {
+        val current = glove("100", StatType.RANGED_DAMAGE to "50")
+        val candidate = glove("120", StatType.LIFESTEAL to "10")
+        val result = ReplacementEvaluator.compare(
+            BuildState(listOf(current)),
+            SourceId.GLOVE,
+            candidate,
+            WeaponMode.MELEE,
+        )
+
+        val changes = result.changes.associateBy { it.label }
+        assertEquals(setOf("Base Damage", "Ranged Damage", "Lifesteal"), changes.keys)
+        assertTrue(changes.getValue("Base Damage").affectsDecision)
+        assertFalse(changes.getValue("Ranged Damage").affectsDecision)
+        assertFalse(changes.getValue("Lifesteal").affectsDecision)
+        assertFalse("Melee Damage" in changes)
     }
 
     private fun glove(

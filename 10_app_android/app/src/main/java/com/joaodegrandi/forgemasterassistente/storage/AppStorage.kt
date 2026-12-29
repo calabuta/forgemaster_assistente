@@ -2,8 +2,10 @@ package com.joaodegrandi.forgemasterassistente.storage
 
 import android.content.Context
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.preferencesDataStore
 import com.joaodegrandi.forgemasterassistente.model.BuildState
 import com.joaodegrandi.forgemasterassistente.model.CalibrationDraft
@@ -24,7 +26,9 @@ import kotlinx.serialization.json.Json
 
 private val Context.forgeMasterDataStore by preferencesDataStore(name = "forgemaster_state")
 
-class AppStorage(private val context: Context) {
+class AppStorage(private val dataStore: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.forgeMasterDataStore)
+
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
@@ -40,7 +44,7 @@ class AppStorage(private val context: Context) {
         CalibrationDraft.serializer(),
         CalibrationDraft(),
     )
-    val weaponModeFlow: Flow<WeaponMode> = context.forgeMasterDataStore.data.map { preferences ->
+    val weaponModeFlow: Flow<WeaponMode> = dataStore.data.map { preferences ->
         preferences[Keys.WEAPON_MODE]?.let { encoded ->
             runCatching { json.decodeFromString(WeaponMode.serializer(), encoded) }
                 .recoverCatching { WeaponMode.valueOf(encoded) }
@@ -48,7 +52,7 @@ class AppStorage(private val context: Context) {
         } ?: WeaponMode.MELEE
     }
     val undoFlow: Flow<UndoState?> = nullableValueFlow(Keys.UNDO, UndoState.serializer())
-    val cropProfilesFlow: Flow<List<CropProfile>> = context.forgeMasterDataStore.data.map { preferences ->
+    val cropProfilesFlow: Flow<List<CropProfile>> = dataStore.data.map { preferences ->
         preferences[Keys.CROPS]?.let { encoded ->
             runCatching {
                 json.decodeFromString(ListSerializer(CropProfile.serializer()), encoded)
@@ -62,14 +66,19 @@ class AppStorage(private val context: Context) {
     )
 
     suspend fun saveWeaponMode(mode: WeaponMode) {
-        context.forgeMasterDataStore.edit {
+        dataStore.edit {
             it[Keys.WEAPON_MODE] = json.encodeToString(WeaponMode.serializer(), mode)
         }
     }
 
     suspend fun saveBuild(build: BuildState, clearCalibration: Boolean = true) {
-        context.forgeMasterDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             preferences[Keys.BUILD] = json.encodeToString(BuildState.serializer(), build)
+            build.sources
+                .filter { it.id in EQUIPMENT_SOURCE_IDS }
+                .forEach { source ->
+                    preferences.learnEquipmentNames(listOf(source.name), source.id)
+                }
             if (clearCalibration) {
                 preferences.remove(Keys.CALIBRATION)
             }
@@ -77,7 +86,7 @@ class AppStorage(private val context: Context) {
     }
 
     suspend fun saveCalibrationSource(source: SourceRecord, selectedSources: List<SourceId>) {
-        context.forgeMasterDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             val current = preferences.decodeOrDefault(
                 Keys.CALIBRATION,
                 CalibrationDraft.serializer(),
@@ -94,22 +103,25 @@ class AppStorage(private val context: Context) {
                 CalibrationDraft.serializer(),
                 updated,
             )
+            if (source.id in EQUIPMENT_SOURCE_IDS) {
+                preferences.learnEquipmentNames(listOf(source.name), source.id)
+            }
         }
     }
 
     suspend fun saveCalibrationDraft(draft: CalibrationDraft) {
-        context.forgeMasterDataStore.edit {
+        dataStore.edit {
             it[Keys.CALIBRATION] = json.encodeToString(CalibrationDraft.serializer(), draft)
         }
     }
 
     suspend fun discardCalibration() {
-        context.forgeMasterDataStore.edit { it.remove(Keys.CALIBRATION) }
+        dataStore.edit { it.remove(Keys.CALIBRATION) }
     }
 
     suspend fun confirmReplacement(sourceId: SourceId, candidate: SourceRecord): Boolean {
         var changed = false
-        context.forgeMasterDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             val build = preferences.decodeOrDefault(Keys.BUILD, BuildState.serializer(), BuildState())
             val previous = build.source(sourceId) ?: return@edit
             val replacement = candidate.copy(id = sourceId)
@@ -119,6 +131,12 @@ class AppStorage(private val context: Context) {
                 UndoState.serializer(),
                 UndoState(previous),
             )
+            if (sourceId in EQUIPMENT_SOURCE_IDS) {
+                preferences.learnEquipmentNames(
+                    listOf(previous.name, replacement.name),
+                    sourceId,
+                )
+            }
             changed = true
         }
         return changed
@@ -126,7 +144,7 @@ class AppStorage(private val context: Context) {
 
     suspend fun undoLastReplacement(): Boolean {
         var changed = false
-        context.forgeMasterDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             val undo = preferences.decodeOrNull(Keys.UNDO, UndoState.serializer()) ?: return@edit
             val build = preferences.decodeOrDefault(Keys.BUILD, BuildState.serializer(), BuildState())
             preferences[Keys.BUILD] = json.encodeToString(
@@ -140,7 +158,7 @@ class AppStorage(private val context: Context) {
     }
 
     suspend fun saveCropProfiles(profiles: List<CropProfile>) {
-        context.forgeMasterDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             preferences[Keys.CROPS] = json.encodeToString(
                 ListSerializer(CropProfile.serializer()),
                 profiles,
@@ -149,22 +167,29 @@ class AppStorage(private val context: Context) {
     }
 
     suspend fun resetCropProfiles() {
-        context.forgeMasterDataStore.edit { it.remove(Keys.CROPS) }
+        dataStore.edit { it.remove(Keys.CROPS) }
     }
 
     suspend fun learnEquipmentNames(names: List<String>, sourceId: SourceId) {
-        context.forgeMasterDataStore.edit { preferences ->
-            val current = preferences.decodeOrDefault(
-                Keys.LEARNED_EQUIPMENT_NAMES,
-                learnedEquipmentNamesSerializer,
-                emptyMap(),
-            )
-            val updated = EquipmentSlotDetector.learnNames(current, names, sourceId)
-            preferences[Keys.LEARNED_EQUIPMENT_NAMES] = json.encodeToString(
-                learnedEquipmentNamesSerializer,
-                updated,
-            )
+        dataStore.edit { preferences ->
+            preferences.learnEquipmentNames(names, sourceId)
         }
+    }
+
+    private fun MutablePreferences.learnEquipmentNames(
+        names: List<String>,
+        sourceId: SourceId,
+    ) {
+        val current = decodeOrDefault(
+            Keys.LEARNED_EQUIPMENT_NAMES,
+            learnedEquipmentNamesSerializer,
+            emptyMap(),
+        )
+        val updated = EquipmentSlotDetector.learnNames(current, names, sourceId)
+        this[Keys.LEARNED_EQUIPMENT_NAMES] = json.encodeToString(
+            learnedEquipmentNamesSerializer,
+            updated,
+        )
     }
 
     suspend fun currentBuild(): BuildState = buildFlow.first()
@@ -178,14 +203,14 @@ class AppStorage(private val context: Context) {
         key: Preferences.Key<String>,
         serializer: kotlinx.serialization.KSerializer<T>,
         default: T,
-    ): Flow<T> = context.forgeMasterDataStore.data.map { preferences ->
+    ): Flow<T> = dataStore.data.map { preferences ->
         preferences.decodeOrDefault(key, serializer, default)
     }
 
     private fun <T> nullableValueFlow(
         key: Preferences.Key<String>,
         serializer: kotlinx.serialization.KSerializer<T>,
-    ): Flow<T?> = context.forgeMasterDataStore.data.map { preferences ->
+    ): Flow<T?> = dataStore.data.map { preferences ->
         preferences.decodeOrNull(key, serializer)
     }
 
@@ -209,5 +234,18 @@ class AppStorage(private val context: Context) {
         val UNDO = stringPreferencesKey("undo_json")
         val CROPS = stringPreferencesKey("crop_profiles_json")
         val LEARNED_EQUIPMENT_NAMES = stringPreferencesKey("learned_equipment_names_json")
+    }
+
+    private companion object {
+        val EQUIPMENT_SOURCE_IDS = setOf(
+            SourceId.HEAD,
+            SourceId.TORSO,
+            SourceId.GLOVE,
+            SourceId.NECKLACE,
+            SourceId.RING,
+            SourceId.WEAPON,
+            SourceId.BOOT,
+            SourceId.BELT,
+        )
     }
 }
